@@ -1,3 +1,5 @@
+
+
 """
 Centralized application configuration.
 

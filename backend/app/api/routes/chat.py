@@ -1,3 +1,4 @@
+
 import json
 
 from fastapi import APIRouter, Depends
@@ -88,24 +89,21 @@ async def chat_stream(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Server-Sent-Events style streaming response for the chat UI.
-
-    Emits newline-delimited JSON events:
+    """
+    Emits newline-delimited JSON events with robust mid-stream error handling:
       {"type": "sources", "sources": [...]}
       {"type": "token", "content": "..."}
       {"type": "confidence", "confidence": 0.87, "match_quality": "High", "top_similarity": 0.91}
       {"type": "done", "conversation_id": "...", "message_id": "..."}
+      OR on error:
+      {"type": "error", "message": "..."}
     """
-    # Improvement #7 — Document Ownership Validation
+    # Document Ownership Validation
     if request.document_id:
-        await document_service.validate_document_access(
-            db, request.document_id, user_id=current_user.id
-        )
+        await document_service.validate_document_access(db, request.document_id, user_id=current_user.id)
     if request.document_ids:
         for doc_id in request.document_ids:
-            await document_service.validate_document_access(
-                db, doc_id, user_id=current_user.id
-            )
+            await document_service.validate_document_access(db, doc_id, user_id=current_user.id)
 
     convo = await conversation_service.get_or_create_conversation(
         db, request.conversation_id, request.document_id, request.message, user_id=current_user.id
@@ -113,51 +111,59 @@ async def chat_stream(
     history = await conversation_service.get_history(db, convo.id)
     await conversation_service.add_message(db, convo.id, MessageRole.USER, request.message)
 
+    # Retrieve once for sources & confidence
     hits = await rag_service.retrieve(
         request.message, document_id=request.document_id, document_ids=request.document_ids
     )
     sources = [
-        {
-            "document_id": h["metadata"]["document_id"],
-            "document_name": h["metadata"]["document_name"],
-            "chunk_index": h["metadata"]["chunk_index"],
-            "text": h["text"],
-            "score": h["score"] or 0.0,
-        }
+        SourceChunk(
+            document_id=h["metadata"]["document_id"],
+            document_name=h["metadata"]["document_name"],
+            chunk_index=h["metadata"].get("chunk_index", h["metadata"].get("chunk_id", 0)),
+            text=h["text"],
+            score=h["score"] or 0.0,
+            case_name=h["metadata"].get("case_name"),
+            court=h["metadata"].get("court"),
+            year=h["metadata"].get("year"),
+            paragraph=h["metadata"].get("paragraph"),
+            page=h["metadata"].get("page"),
+        )
         for h in hits
     ]
-
-    # Compute confidence immediately (before streaming starts) so it can be
-    # emitted right after the stream finishes.
     confidence_meta = rag_service.compute_confidence(hits)
 
     async def event_generator():
-        yield json.dumps({"type": "sources", "sources": sources}) + "\n"
-        full_text = ""
-        async for token in rag_service.stream_answer(
-            request.message,
-            history=history,
-            document_id=request.document_id,
-            document_ids=request.document_ids,
-        ):
-            full_text += token
-            yield json.dumps({"type": "token", "content": token}) + "\n"
+        try:
+            # 1. Sources immediately
+            yield json.dumps({"type": "sources", "sources": [s.dict() for s in sources]}) + "\n"
 
-        # Improvement #4: emit confidence metadata before "done"
-        yield json.dumps({
-            "type": "confidence",
-            **confidence_meta,
-        }) + "\n"
+            # 2. Token stream
+            full_text = ""
+            async for token in rag_service.stream_answer(
+                request.message,
+                history=history,
+                document_id=request.document_id,
+                document_ids=request.document_ids,
+            ):
+                full_text += token
+                yield json.dumps({"type": "token", "content": token}) + "\n"
 
-        msg = await conversation_service.add_message(
-            db, convo.id, MessageRole.ASSISTANT, full_text, sources=sources
-        )
-        yield json.dumps(
-            {"type": "done", "conversation_id": convo.id, "message_id": msg.id}
-        ) + "\n"
+            # 3. Confidence metadata
+            yield json.dumps({"type": "confidence", **confidence_meta}) + "\n"
+
+            # 4. Persist & Done
+            msg = await conversation_service.add_message(
+                db, convo.id, MessageRole.ASSISTANT, full_text, sources=[s.dict() for s in sources]
+            )
+            yield json.dumps({"type": "done", "conversation_id": convo.id, "message_id": msg.id}) + "\n"
+
+        except Exception as e:
+            # Catch any downstream error (Ollama down, timeout, database error) mid-stream
+            # and yield it as a clean NDJSON line instead of crashing Uvicorn with a 500.
+            error_msg = f"Streaming generation error: {str(e)}"
+            yield json.dumps({"type": "error", "message": error_msg}) + "\n"
 
     return StreamingResponse(event_generator(), media_type="application/x-ndjson")
-
 
 @router.get("/conversations", response_model=ConversationListResponse)
 async def list_conversations(
